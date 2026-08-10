@@ -45,3 +45,34 @@ def test_gloss_map_dedupes_first_wins():
         {"pl": "Z", "uk": "інше"},  # той самий нормалізований ключ → перший лишається
     ]}
     assert reading.gloss_map(obj) == {"z": "з"}
+
+
+async def test_extract_reconstructs_text_from_sentences(monkeypatch):
+    """`text` більше НЕ у схемі (економія токенів) — extract() збирає його з `sentences`."""
+    from app.integrations import ai
+
+    async def _fake(*a, **k):
+        return {  # відповідь моделі без ключа `text`
+            "title": "Kot",
+            "sentences": ["Kot pije mleko.", "Pies śpi."],
+            "glossary": [{"pl": "kot", "uk": "кіт"}, {"pl": "", "uk": "порожнє"}],
+        }
+
+    monkeypatch.setattr(ai, "ask_json_image", _fake)
+    obj = await reading.extract("BASE64")
+    assert obj is not None
+    assert obj["text"] == "Kot pije mleko. Pies śpi."  # реконструйовано з рядків
+    assert obj["sentences"] == ["Kot pije mleko.", "Pies śpi."]
+    assert obj["glossary"] == [{"pl": "kot", "uk": "кіт"}]  # порожній pl відкинуто
+    assert obj["title"] == "Kot"
+
+
+async def test_extract_none_when_no_sentences(monkeypatch):
+    """Порожні/відсутні рядки (напр. обрив по max_tokens) → None, а не битий обʼєкт."""
+    from app.integrations import ai
+
+    async def _empty(*a, **k):
+        return {"title": "x", "sentences": [], "glossary": []}
+
+    monkeypatch.setattr(ai, "ask_json_image", _empty)
+    assert await reading.extract("BASE64") is None

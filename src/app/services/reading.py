@@ -24,11 +24,13 @@ _TTL = 30 * 24 * 3600  # читанка живе місяць — дитина �
 _MAX_GLOSSARY = 120  # стеля словника (захист від величезних сторінок)
 
 # JSON-схема витягу (structured output) — гарантовано валідний обʼєкт
+# `text` НЕ у схемі навмисно: він = ті самі `sentences`, тож дублювати його у відповіді
+# — марна витрата токенів (щільна сторінка + словник на 120 слів обривали JSON по max_tokens).
+# Звʼязний текст реконструюємо з `sentences` в extract().
 EXTRACT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "title": {"type": "string"},
-        "text": {"type": "string"},
         "sentences": {"type": "array", "items": {"type": "string"}},
         "glossary": {
             "type": "array",
@@ -40,7 +42,7 @@ EXTRACT_SCHEMA: dict[str, Any] = {
             },
         },
     },
-    "required": ["title", "text", "sentences", "glossary"],
+    "required": ["title", "sentences", "glossary"],
     "additionalProperties": False,
 }
 
@@ -55,10 +57,10 @@ _SYSTEM = (
     "той варіант, що дає правильне польське слово. Не вигадуй і не додавай речень, яких немає. "
     "Ігноруй сторонні написи (номери сторінок, підписи до картинок, службові позначки «dź Dź»).\n"
     "2. `title` — короткий заголовок тексту (якщо є) або 2-3 слова про зміст.\n"
-    "3. `text` — весь звʼязний текст; абзаци розділяй порожнім рядком.\n"
-    "4. `sentences` — той самий текст, поділений на КОРОТКІ рядки для читання (речення; довгі "
-    "речення можна ділити по комах/тире). Кожен рядок — те, що дитині зручно прочитати за раз.\n"
-    "5. `glossary` — КОЖНЕ різне слово з тексту (у формі, як у тексті, малими літерами, без "
+    "3. `sentences` — ВЕСЬ текст зі сторінки, по порядку, поділений на КОРОТКІ рядки для читання "
+    "(речення; довгі речення можна ділити по комах/тире). Кожен рядок — те, що дитині зручно "
+    "прочитати за раз. Разом рядки мають складати весь текст, нічого не пропускай.\n"
+    "4. `glossary` — КОЖНЕ різне слово з тексту (у формі, як у тексті, малими літерами, без "
     "пунктуації) з простим українським перекладом У КОНТЕКСТІ. Включай і службові слова "
     "(i, w, z, na, do, ale). Максимум "
     + str(_MAX_GLOSSARY)
@@ -124,16 +126,16 @@ async def extract(image_b64: str, media_type: str = "image/jpeg") -> dict | None
         EXTRACT_SCHEMA,
         media_type=media_type,
         strong=True,
-        max_tokens=4000,
+        max_tokens=8000,
         label="reading_ocr",
     )
-    if not isinstance(obj, dict) or not str(obj.get("text", "")).strip():
+    if not isinstance(obj, dict):
         return None
-    # нормалізуємо/підчищаємо структуру
-    text = str(obj["text"]).strip()
+    # нормалізуємо/підчищаємо структуру; звʼязний `text` реконструюємо з рядків (див. схему)
     sentences = [str(s).strip() for s in obj.get("sentences", []) if str(s).strip()]
-    if not sentences:
-        sentences = split_sentences(text)
+    text = " ".join(sentences).strip()
+    if not text:
+        return None
     glossary = [
         {"pl": str(g.get("pl", "")).strip(), "uk": str(g.get("uk", "")).strip()}
         for g in obj.get("glossary", [])
