@@ -436,11 +436,13 @@ async def cb_examdate(cb: CallbackQuery) -> None:
     if not exam_dates.is_official(iso):
         await cb.answer("Оберіть офіційну дату зі списку.", show_alert=True)
         return
-    until = await access.set_exam_date(cb.from_user.id, iso)
+    # поза AccessMiddleware: дата — лише ціль навчання; доступ продовжує тільки чинне
+    # admin-вікно (див. access.set_exam_date), trial/підписку/протермінованих — ні
+    extended = await access.set_exam_date(cb.from_user.id, iso)
     await cb.answer()
     await cb.message.answer(
         f"✅ Дату іспиту збережено: <b>{exam_dates.label(iso)}</b>."
-        + (f"\nДоступ активний до <b>{until}</b>." if until else ""),
+        + (f"\n🔓 Доступ продовжено до дня іспиту — <b>{extended}</b>." if extended else ""),
         reply_markup=to_menu_kb(),
     )
 

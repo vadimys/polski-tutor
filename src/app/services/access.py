@@ -1,9 +1,11 @@
 """Контроль доступу: запити, схвалення адміном, терміни, перевірка дозволу.
 
-Правила терміну (за специфікацією користувача):
+Правила терміну admin-схвалення `approve()` (за специфікацією користувача):
 - дата не підтверджена  → доступ +6 місяців;
 - дата < 6 місяців       → +6 місяців (мінімум);
 - дата ≥ 6 місяців       → до дати іспиту.
+Self-serve trial, Stars-підписка, winback і викладачі мають ФІКСОВАНІ терміни: вибір дати
+іспиту (`set_exam_date`) їх НЕ продовжує — інакше це був би безкоштовний доступ до найдальшої сесії.
 """
 
 from __future__ import annotations
@@ -76,8 +78,9 @@ def compute_access_until(exam_date: str, confirmed: bool, today: date) -> date:
 def extend_until(current_until: str, exam_date: str) -> str:
     """Подовжити доступ до дати іспиту, якщо вона ПІЗНІШЕ за поточний кінець.
 
-    Сценарій: доступ дали на 6 міс (дата не підтв.); користувач зареєструвався й
-    дав реальну дату — якщо вона за межами поточного вікна, продовжуємо до неї.
+    Сценарій (ЛИШЕ admin-вікно, див. `set_exam_date`): адмін дав 6 міс (дата не підтв.);
+    користувач зареєструвався й дав реальну дату — якщо вона за межами вікна, продовжуємо до неї.
+    Чиста функція без перевірок права — НЕ викликай її для trial/підписки/протермінованих.
     """
     if not exam_date:
         return current_until
@@ -273,6 +276,34 @@ async def students_of(teacher_id: int) -> list[int]:
         return [r[0] for r in rows.all()]
 
 
+def admin_window_key(user_id: int) -> str:
+    """Маркер «чинне admin-вікно»: значення = until, який видав `approve()`.
+
+    Лише таке вікно має право (за специфікацією) дотягнутись до дати іспиту. Маркер
+    самоанулюється: щойно until змінить будь-хто інший (оплата, winback, викладач,
+    саме продовження) — значення вже не збігається і права немає."""
+    return f"access:admin_window:{user_id}"
+
+
+async def _remember_admin_window(user_id: int, until: date) -> None:
+    """Позначити вікно, щойно видане адміном. TTL — до кінця вікна (+1 день запасу)."""
+    ttl_days = max(1, (until - clock.today_local()).days + 1)
+    try:
+        await _anchor_r().set(admin_window_key(user_id), until.isoformat(), ex=ttl_days * 86400)
+    except Exception:
+        pass  # fail-closed: без маркера лише не буде авто-продовження до іспиту; схвалення діє
+
+
+async def _is_admin_window(user_id: int, until: str) -> bool:
+    """Чи поточний until — досі те саме, ще не протерміноване admin-вікно."""
+    if not until or until < clock.today_local().isoformat():
+        return False  # '' — безстроково (не вкорочуємо); минуле вікно — не воскрешаємо
+    try:
+        return await _anchor_r().get(admin_window_key(user_id)) == until
+    except Exception:
+        return False  # Redis недоступний → не продовжуємо (fail-closed)
+
+
 async def approve(user_id: int) -> str:
     """Схвалити; повертає дату кінця доступу (ISO) або '' якщо користувача немає."""
     async with session_factory()() as s:
@@ -284,11 +315,18 @@ async def approve(user_id: int) -> str:
         u.access_until = until.isoformat()
         u.decided_at = clock.now_local().isoformat(timespec="minutes")
         await s.commit()
-        return until.isoformat()
+    await _remember_admin_window(user_id, until)
+    return until.isoformat()
 
 
 async def set_exam_date(user_id: int, exam_date: str) -> str:
-    """Підтвердити дату іспиту; подовжити доступ до неї, якщо треба. Повертає новий until."""
+    """Зберегти підтверджену дату іспиту (ціль навчання). Доступ зазвичай НЕ змінюється.
+
+    Виклик поза AccessMiddleware (`onb:exam`, підроблюваний callback), тож дата іспиту НЕ є
+    платіжним інструментом: trial / підписку / winback / протермінованих не продовжуємо.
+    Виняток — чинне admin-вікно з `approve()` (див. `admin_window_key`): якщо іспит пізніше
+    за його кінець, тягнемо доступ до іспиту РАЗ. Повертає новий until (ISO), якщо доступ
+    продовжено, інакше ''."""
     async with session_factory()() as s:
         u = await s.get(User, user_id)
         if u is None:
@@ -296,10 +334,19 @@ async def set_exam_date(user_id: int, exam_date: str) -> str:
         u.exam_date = exam_date
         u.exam_date_confirmed = True
         u.exam_result = ""  # нова ціль → результат старого іспиту скидаємо (перецілення)
-        if u.access_status == "approved":
-            u.access_until = extend_until(u.access_until, exam_date)
+        until = u.access_until or ""
+        extended = ""
+        if u.access_status == "approved" and await _is_admin_window(user_id, until):
+            new_until = extend_until(until, exam_date)
+            if new_until != until:
+                u.access_until = extended = new_until
         await s.commit()
-        return u.access_until
+    if extended:
+        try:  # маркер і так не збігається з новим until; прибираємо для гігієни
+            await _anchor_r().delete(admin_window_key(user_id))
+        except Exception:
+            pass
+    return extended
 
 
 async def set_exam_result(user_id: int, result: str) -> None:
