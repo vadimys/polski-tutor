@@ -17,7 +17,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from app.bot.keyboards import cancel_kb, support_category_kb, to_menu_kb
 from app.config import settings
-from app.services import clock, support
+from app.services import clock, notify, support
 
 router = Router()
 
@@ -75,7 +75,8 @@ async def on_text(message: Message, state: FSMContext) -> None:
     if settings.admin_id:
         kb = InlineKeyboardBuilder()
         kb.button(text="🎫 Відкрити тікет", callback_data=f"ac:ticket:{tid}")
-        await message.bot.send_message(
+        await notify.send(
+            message.bot,
             settings.admin_id,
             f"🆘 <b>Нове звернення #{tid}</b> · {support.cat_label(cat)}\n"
             f"Від: {html.escape(name)}\n\n{html.escape(message.text or '')}",

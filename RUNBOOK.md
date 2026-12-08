@@ -33,6 +33,21 @@ git pull --ff-only && docker compose up -d --build bot
 
 - **Шторм 429 від Anthropic / дорого:** опусти стелю одночасних викликів у `.env` → `AI_MAX_CONCURRENCY=3`, тоді `docker compose up -d --force-recreate bot`. Ліміт на юзера: `AI_DAILY_LIMIT`.
 - **Спам алертів:** `ALERT_THROTTLE_SECS` (за замовч. 600).
+- **Тиша повністю:** `NOTIFICATIONS_ENABLED=false` (дефолт) — бот не шле нічого сам: ні нагадувань/розсилок учням, ні пінгів адміну, ні інфра-алертів. Увімкнути: `true` у `.env` + `docker compose up -d --force-recreate bot`.
+
+## Видалити всіх користувачів, крім адміна
+
+```bash
+# 1) бекап (custom-формат: відновлюється pg_restore --clean, на відміну від .sql.gz нижче)
+docker compose exec -T postgres pg_dump -U polski -Fc polski > pre-purge-$(date +%F).dump
+docker compose exec -T redis redis-cli SAVE && docker compose cp redis:/data/dump.rdb ./pre-purge-$(date +%F).rdb
+# 2) dry-run: що буде видалено (нічого не змінює)
+docker compose exec -T bot python - < scripts/purge_users.py
+# 3) видалення (незворотно; payments видаляються каскадом разом із користувачами)
+docker compose exec -T bot python - --yes --keep-admin <ADMIN_ID> < scripts/purge_users.py
+```
+
+Відкат із цього бекапу: `docker compose stop bot && docker compose exec -T postgres pg_restore -U polski -d polski --clean --if-exists < pre-purge-<дата>.dump && docker compose start bot`.
 - **Бюджет-поріг алерту:** `AI_DAILY_BUDGET_USD` (0 = вимкнути).
 - **CPU/RAM/диск:** `docker stats` (миттєвий зріз). Диск: `df -h`, `docker system df`; чистка: `docker system prune -f`.
 

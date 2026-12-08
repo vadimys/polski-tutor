@@ -24,3 +24,15 @@ def test_support_keyboard_callbacks():
 
     cbs = [b.callback_data for row in support_category_kb().inline_keyboard for b in row]
     assert cbs == ["support:cat:problem", "support:cat:idea"]
+
+
+async def test_delete_user_tickets_removes_only_that_users(fake_redis, monkeypatch):
+    """GDPR /zapomnij: тікети створюються з полем "uid" — саме по ньому й видаляємо
+    (раніше фільтр шукав "user_id" і не видаляв нічого)."""
+    monkeypatch.setattr(support, "_redis", None)
+    a = await support.create(111, "@a", "problem", "мій текст", "2026-12-08 10:00")
+    b = await support.create(222, "@b", "idea", "інший", "2026-12-08 10:01")
+    assert await support.delete_user_tickets(111) == 1
+    assert await support.get(a) is None
+    assert (await support.get(b))["uid"] == 222
+    assert await support.delete_user_tickets(111) == 0

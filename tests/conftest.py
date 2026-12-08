@@ -55,9 +55,11 @@ async def fake_redis(monkeypatch):
     Патчить `Redis.from_url` → fakeredis з єдиним FakeServer (усі сервіси-синглтони
     бачать спільні дані), і скидає закешовані клієнти сервісів, які тест чіпає, щоб
     не було витоку стану між тестами. Повертає FakeServer (за потреби прямого доступу)."""
+    import fakeredis
     import fakeredis.aioredis as far
 
-    server = far.FakeServer()
+    # FakeServer — з кореня пакета: у fakeredis ≥2.3x його прибрали з fakeredis.aioredis
+    server = fakeredis.FakeServer()
 
     def _from_url(_url, **kw):
         return far.FakeRedis(server=server, decode_responses=kw.get("decode_responses", False))

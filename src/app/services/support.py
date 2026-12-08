@@ -71,7 +71,12 @@ async def count_open() -> int:
 async def delete_user_tickets(user_id: int) -> int:
     """Видалити всі тікети користувача (GDPR-забуття). Повертає к-сть видалених."""
     raw = await _r().hgetall(_TICKETS)
-    victims = [k for k, v in raw.items() if json.loads(v).get("user_id") == user_id]
+    # create() пише власника в "uid" (раніше тут шукали "user_id" → тікети НІКОЛИ не
+    # видалялись при /zapomnij); "user_id" лишаємо як фолбек на випадок старих записів
+    victims = [
+        k for k, v in raw.items()
+        if user_id in (json.loads(v).get("uid"), json.loads(v).get("user_id"))
+    ]
     if victims:
         await _r().hdel(_TICKETS, *victims)
     return len(victims)

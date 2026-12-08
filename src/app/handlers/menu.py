@@ -40,6 +40,7 @@ from app.services import (
     leaderboard,
     league,
     missions,
+    notify,
     progress,
     quest,
     resets,
@@ -689,7 +690,8 @@ async def on_reset_reason(message: Message, state: FSMContext) -> None:
         kb.button(text="♻️ Обнулити", callback_data=f"ac:resetask:{uid}")
         kb.button(text="❌ Відхилити", callback_data=f"ac:resetno:{uid}")
         kb.adjust(2)
-        await message.bot.send_message(
+        await notify.send(
+            message.bot,
             settings.admin_id,
             f"♻️ <b>Запит на повний RESET</b>\n{html.escape(name)} (id <code>{uid}</code>)\n"
             f"Коли: {at}\nПричина: {html.escape(reason)}",

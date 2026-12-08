@@ -341,15 +341,33 @@ async def _catchup_due(bot: Bot, hour: int, today: str) -> int:
 
 
 async def _run_hour(bot: Bot, purged_on: str | None) -> str | None:
-    """Робота однієї години: персональні нудж(і) + (раз/добу) ретеншн і exam/завдання."""
+    """Робота однієї години: персональні нудж(і) + (раз/добу) ретеншн і exam/завдання.
+
+    🔕 Усі розсилки — лише при NOTIFICATIONS_ENABLED=true; ретеншн-очищення (GDPR) працює
+    завжди, бо це прибирання даних, а не сповіщення."""
     now = clock.now_local()
     today = clock.today_local().isoformat()
-    sent = await _nudge_due(bot, now.hour, today)
+    if settings.notifications_enabled:
+        await _push_hour(bot, now.hour, today)
+    if now.hour == _PURGE_HOUR and purged_on != today:  # ретеншн — раз на добу
+        purged_on = today
+        try:
+            purged = await gdpr.purge_stale(clock.today_local())
+            if purged:
+                logger.info("Retention: видалено %d denied-користувачів", purged)
+        except Exception:
+            logger.exception("retention purge failed")
+    return purged_on
+
+
+async def _push_hour(bot: Bot, hour: int, today: str) -> None:
+    """Усі проактивні повідомлення години (користувачам і в alerts-канал)."""
+    sent = await _nudge_due(bot, hour, today)
     if sent:
-        logger.info("Nudge о %02d:00 → %d users", now.hour, sent)
-    caught = await _catchup_due(bot, now.hour, today)
+        logger.info("Nudge о %02d:00 → %d users", hour, sent)
+    caught = await _catchup_due(bot, hour, today)
     if caught:
-        logger.info("Catch-up о %02d:00 → %d users", now.hour, caught)
+        logger.info("Catch-up о %02d:00 → %d users", hour, caught)
     try:  # бюджет-алерт AI — щогодини, спрацьовує раз/добу при перетині порогу
         from app.services import aicost, alerts
 
@@ -362,22 +380,13 @@ async def _run_hour(bot: Bot, purged_on: str | None) -> str | None:
             )
     except Exception:  # noqa: BLE001
         logger.exception("budget alert failed")
-    if now.hour == _PURGE_HOUR and purged_on != today:  # ретеншн — раз на добу
-        purged_on = today
-        try:
-            purged = await gdpr.purge_stale(clock.today_local())
-            if purged:
-                logger.info("Retention: видалено %d denied-користувачів", purged)
-        except Exception:
-            logger.exception("retention purge failed")
-    if now.hour == _DIGEST_HOUR:  # метрик-дайджест в alerts-канал — раз на добу
+    if hour == _DIGEST_HOUR:  # метрик-дайджест в alerts-канал — раз на добу
         await _daily_digest(bot, clock.today_local())
-    if now.hour == _EXAM_HOUR:  # exam-lifecycle + завдання + кінець доступу + win-back — раз/добу
+    if hour == _EXAM_HOUR:  # exam-lifecycle + завдання + кінець доступу + win-back — раз/добу
         await _exam_lifecycle(bot, clock.today_local())
         await _assignment_reminders(bot, clock.today_local())
         await _expiry_reminders(bot, clock.today_local())
         await _winback(bot, clock.today_local())
-    return purged_on
 
 
 async def daily_nudge_loop(bot: Bot) -> None:

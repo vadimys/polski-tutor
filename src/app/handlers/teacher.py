@@ -29,6 +29,7 @@ from app.services import (
     clock,
     groups,
     leaderboard,
+    notify,
     progress,
     quest,
     viewas,
@@ -523,6 +524,9 @@ async def on_notify(message: Message, state: FSMContext) -> None:
     gid = int(data.get("gid", 0))
     if not await _owns_group(tid, gid):
         await _deny_foreign(message)
+        return
+    if not notify.enabled():  # 🔕 глобальний вимикач сповіщень
+        await message.answer("🔕 Розсилки зараз вимкнено.", reply_markup=to_menu_kb())
         return
     ids = await groups.members(gid) if gid else await access.students_of(tid)
     if not ids:

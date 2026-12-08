@@ -36,6 +36,7 @@ from app.services import (
     exam_dates,
     experiments,
     groups,
+    notify,
     referrals,
     viewas,
     vocab,
@@ -142,7 +143,9 @@ async def _grant_referral(message: Message, uid: int, teacher_id: int, group_id:
     name = f"@{message.from_user.username}" if message.from_user.username else message.from_user.full_name
     with suppress(Exception):
         where = f" у групу «{html.escape(group_name)}»" if group_name else " за твоїм посиланням"
-        await message.bot.send_message(teacher_id, f"🎉 Новий учень долучився{where}: {html.escape(name)}")
+        await notify.send(
+            message.bot, teacher_id, f"🎉 Новий учень долучився{where}: {html.escape(name)}"
+        )
 
 
 async def _try_referral(message: Message, uid: int, payload: str) -> bool:
@@ -177,7 +180,8 @@ async def _grant_friend(message: Message, uid: int, referrer: int) -> None:
         reply_markup=approved_kb(),
     )
     with suppress(Exception):  # підбадьорити запрошувача (petля живіша)
-        await message.bot.send_message(
+        await notify.send(
+            message.bot,
             referrer,
             f"🎉 Твій друг долучився за твоїм посиланням! Щойно він оформить підписку — "
             f"ти отримаєш <b>+{settings.referral_reward_days} днів</b> доступу. Дякуємо, що ділишся 🙌",
@@ -374,7 +378,8 @@ async def on_teacher_app(message: Message, state: FSMContext) -> None:
     )
     if settings.admin_id:
         name = f"@{username}" if username else (message.from_user.full_name or str(uid))
-        await message.bot.send_message(
+        await notify.send(
+            message.bot,
             settings.admin_id,
             f"👩‍🏫 <b>Заявка ВИКЛАДАЧА</b>\nКористувач: {html.escape(name)} (id <code>{uid}</code>)\n\n"
             f"{html.escape(message.text)}",
@@ -502,7 +507,8 @@ async def cb_send(cb: CallbackQuery, state: FSMContext) -> None:
     )
     if settings.admin_id:  # інформуємо (без схвалення — доступ уже відкрито)
         name = f"@{username}" if username else (cb.from_user.full_name or str(uid))
-        await cb.bot.send_message(
+        await notify.send(
+            cb.bot,
             settings.admin_id,
             f"🆕 <b>Новий учень (self-serve trial)</b>: {html.escape(name)} "
             f"(id <code>{uid}</code>) · дата: <b>{_fmt(exam_date, confirmed)}</b> · до {until}",
@@ -515,15 +521,18 @@ async def cb_extend(cb: CallbackQuery) -> None:
     await cb.answer()
     uid = cb.from_user.id
     username = cb.from_user.username or ""
+    if not (settings.admin_id and notify.enabled()):  # 🔕 запит нікуди не дійде — не брешемо
+        await cb.message.answer("ℹ️ Запити на продовження зараз не приймаються.")
+        return
     await cb.message.answer("📨 Запит на продовження надіслано. Щойно вирішу — сповіщу 🙂")
-    if settings.admin_id:
-        name = f"@{username}" if username else (cb.from_user.full_name or str(uid))
-        await cb.bot.send_message(
-            settings.admin_id,
-            f"🔓 <b>Запит на ПРОДОВЖЕННЯ</b> (trial вичерпано)\n{html.escape(name)} "
-            f"(id <code>{uid}</code>)",
-            reply_markup=admin_extend_kb(uid),
-        )
+    name = f"@{username}" if username else (cb.from_user.full_name or str(uid))
+    await notify.send(
+        cb.bot,
+        settings.admin_id,
+        f"🔓 <b>Запит на ПРОДОВЖЕННЯ</b> (trial вичерпано)\n{html.escape(name)} "
+        f"(id <code>{uid}</code>)",
+        reply_markup=admin_extend_kb(uid),
+    )
 
 
 @router.callback_query(F.data == "onb:contact")
@@ -539,10 +548,13 @@ async def on_contact(message: Message, state: FSMContext) -> None:
     uid = message.from_user.id
     username = message.from_user.username or ""
     name = f"@{username}" if username else (message.from_user.full_name or str(uid))
-    if settings.admin_id:
-        await message.bot.send_message(
-            settings.admin_id,
-            f"✉️ <b>Повідомлення від</b> {html.escape(name)} (id <code>{uid}</code>):\n"
-            f"{html.escape(message.text)}\n\n<i>Відповісти: /reply {uid} текст</i>",
-        )
-    await message.answer("📨 Надіслано адміну. Дякую!")
+    delivered = bool(settings.admin_id) and await notify.send(
+        message.bot,
+        settings.admin_id,
+        f"✉️ <b>Повідомлення від</b> {html.escape(name)} (id <code>{uid}</code>):\n"
+        f"{html.escape(message.text)}\n\n<i>Відповісти: /reply {uid} текст</i>",
+    )
+    if delivered:
+        await message.answer("📨 Надіслано адміну. Дякую!")
+    else:  # 🔕 сповіщення вимкнено — чесно кажемо, що не передали
+        await message.answer("ℹ️ Зв'язок з адміном зараз недоступний — повідомлення не надіслано.")

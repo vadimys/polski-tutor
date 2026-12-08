@@ -22,6 +22,7 @@ from app.services import (
     churn,
     events,
     experiments,
+    notify,
     resets,
     support,
     viewas,
@@ -728,6 +729,10 @@ async def cb_bcast_go(cb: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
     await state.clear()
     seg, text = data.get("seg", "all"), data.get("text", "")
+    if not notify.enabled():  # 🔕 глобальний вимикач сповіщень
+        await cb.answer()
+        await cb.message.answer("🔕 Розсилки вимкнено (NOTIFICATIONS_ENABLED=false) — нічого не надіслано.")
+        return
     ids = await broadcast.recipients(seg)
     await cb.answer("Надсилаю…")
     sent, failed = await broadcast.send(cb.bot, ids, text)

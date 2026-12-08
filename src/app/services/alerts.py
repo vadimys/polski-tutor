@@ -22,6 +22,9 @@ PROJECT = "polski-b1"  # тег проєкту в кожному алерті (�
 
 async def send(text: str, *, fallback_bot: Bot | None = None) -> None:
     """Надіслати інфра-алерт у спільний канал (окремий бот). Фолбек — DM адміну."""
+    if not settings.notifications_enabled:  # 🔕 глобальний вимикач (див. services/notify.py)
+        logger.info("alert suppressed (NOTIFICATIONS_ENABLED=false): %s", text[:120])
+        return
     body = f"🔧 <b>[{PROJECT}]</b>\n{text}"
     if settings.alert_bot_token and settings.alert_chat_id:
         url = f"https://api.telegram.org/bot{settings.alert_bot_token}/sendMessage"

@@ -23,7 +23,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from app.bot.keyboards import menu_kb_for, to_menu_kb
 from app.config import settings
-from app.services import access, billing, experiments, referrals, viewas
+from app.services import access, billing, experiments, notify, referrals, viewas
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -209,7 +209,8 @@ async def on_paid(message: Message) -> None:
         )
         if settings.admin_id:
             with suppress(Exception):
-                await message.bot.send_message(
+                await notify.send(
+                    message.bot,
                     settings.admin_id,
                     f"🆘 <b>ОПЛАТА БЕЗ АКТИВАЦІЇ</b> uid <code>{uid}</code> · {stars}⭐ · "
                     f"charge <code>{charge}</code> — активувати вручну!",
@@ -230,7 +231,8 @@ async def on_paid(message: Message) -> None:
         referrer = await referrals.on_subscription(uid)
         if referrer:
             r_until = await access.extend_days(referrer, settings.referral_reward_days)
-            await message.bot.send_message(
+            await notify.send(
+                message.bot,
                 referrer,
                 f"🎉 Друг, якого ти запросив, оформив підписку! Тобі <b>+"
                 f"{settings.referral_reward_days} днів</b> доступу (до <b>{r_until}</b>). "
@@ -241,7 +243,8 @@ async def on_paid(message: Message) -> None:
     if teacher_id:
         name = f"@{message.from_user.username}" if message.from_user.username else message.from_user.full_name
         try:
-            await message.bot.send_message(
+            await notify.send(
+                message.bot,
                 teacher_id,
                 f"🎉 Твій учень {name} оформив підписку — дякуємо, що приводиш клас! "
                 "Деталі — у /uczniowie.",
@@ -251,7 +254,8 @@ async def on_paid(message: Message) -> None:
     # сповістити адміна (облік)
     if settings.admin_id:
         try:
-            await message.bot.send_message(
+            await notify.send(
+                message.bot,
                 settings.admin_id,
                 f"💰 Оплата: uid <code>{uid}</code> · {stars} ⭐ · до {until}\n"
                 f"charge <code>{charge}</code>  (повернути: /refund {charge})",
