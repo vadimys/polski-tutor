@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 from dataclasses import dataclass
 from datetime import date, timedelta
 
@@ -58,6 +60,38 @@ async def anchor_trial(user_id: int) -> bool:
             await s.commit()
     await r.set(flag, "1")
     return anchored
+
+
+# --- Trial — РАЗ на людину (анти-абʼюз) ---
+# Redis SET HMAC-відбитків id тих, хто вже мав trial (або кому адмін відмовив). Сирий
+# Telegram id НЕ зберігаємо. Свідомо ПЕРЕЖИВАЄ /zapomnij (gdpr._delete_redis її не чистить):
+# законний інтерес — запобігання зловживанням (інакше «видалив дані → новий trial»).
+TRIAL_USED_KEY = "trial:used"
+
+
+def trial_fingerprint(user_id: int) -> str:
+    """HMAC-SHA256(id) на секреті: TRIAL_MARKER_SECRET, інакше BOT_TOKEN.
+    Зміна секрету (або ротація токена без окремого секрету) «забуває» всі маркери."""
+    secret = (settings.trial_marker_secret or settings.bot_token).encode()
+    return hmac.new(secret, str(user_id).encode(), hashlib.sha256).hexdigest()
+
+
+async def trial_used(user_id: int) -> bool:
+    return bool(await _anchor_r().sismember(TRIAL_USED_KEY, trial_fingerprint(user_id)))
+
+
+async def mark_trial_used(user_id: int) -> bool:
+    """Позначити trial використаним (ідемпотентно). True — якщо позначено ВПЕРШЕ:
+    SADD атомарний, тож це й claim проти подвійного тапу/гонки."""
+    return bool(await _anchor_r().sadd(TRIAL_USED_KEY, trial_fingerprint(user_id)))
+
+
+def had_access_decision(status: str, until: str, decided_at: str) -> bool:
+    """Доступ уже видавався (trial/оплата/викладач) або адмін уже вирішував (denied).
+    Такій людині self-serve trial більше не належить — навіть після /zapomnij."""
+    return status in ("approved", "denied") or bool(until) or bool(decided_at)
+
+
 TEACHER_ACCESS_DAYS = 365  # викладачу — довгий доступ (поновлюваний; MVP — рік)
 
 
@@ -103,8 +137,15 @@ async def info(user_id: int) -> AccessInfo:
         u = await s.get(User, user_id)
         if u is None:
             return AccessInfo("new", "", "", False, "")
+        status = u.access_status
+        # «привид»: рядок створено побічно (state.save/goals/година нагадувань) з дефолтним
+        # pending, але доступу ніхто не просив і не вирішував → для доступу це досі «new»
+        if status == "pending" and not u.requested_at and not had_access_decision(
+            status, u.access_until or "", u.decided_at or ""
+        ):
+            status = "new"
         return AccessInfo(
-            u.access_status, u.access_until, u.exam_date, u.exam_date_confirmed,
+            status, u.access_until, u.exam_date, u.exam_date_confirmed,
             u.username, u.role, u.referred_by, u.exam_result,
         )
 
@@ -247,6 +288,35 @@ async def grant_trial(
         u.decided_at = clock.now_local().isoformat(timespec="minutes")
         await s.commit()
         return u.access_until
+
+
+async def start_trial(
+    user_id: int,
+    username: str,
+    referred_by: int,
+    days: int,
+    exam_date: str = "",
+    confirmed: bool = False,
+    group_id: int = 0,
+) -> str | None:
+    """Self-serve / реферальний trial — РАЗ на людину. Єдиний вхід для хендлерів
+    (онбординг поза AccessMiddleware, тож перевірка має бути ТУТ).
+
+    Видає лише статусу «new» (рядка немає / «привид») і якщо маркер `trial:used` ще не стоїть.
+    None — trial НЕ видано (уже мав доступ, pending/denied, використав до /zapomnij або гонка);
+    інакше until (ISO). `grant_trial` лишається сирим примітивом (тести/canary)."""
+    if (await info(user_id)).status != "new":
+        return None
+    if not await mark_trial_used(user_id):  # атомарний claim: повтор після /zapomnij, подвійний тап
+        return None
+    try:
+        return await grant_trial(
+            user_id, username, referred_by, days, exam_date, confirmed, group_id
+        )
+    except BaseException:
+        # збій БД — не «спалюємо» trial: знімаємо маркер, щоб людина могла спробувати ще раз
+        await _anchor_r().srem(TRIAL_USED_KEY, trial_fingerprint(user_id))
+        raise
 
 
 async def extend_days(user_id: int, days: int) -> str:

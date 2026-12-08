@@ -13,6 +13,7 @@ from sqlalchemy import delete, select, update
 from app.config import settings
 from app.db.base import session_factory
 from app.db.models import Assignment, AssignmentDone, Group, Session, User
+from app.services import access
 
 
 async def export_data(user_id: int) -> str:
@@ -129,8 +130,17 @@ async def _delete_pg(s, user_id: int) -> None:
 
 
 async def delete_data(user_id: int) -> None:
-    """Повне видалення даних користувача (право на забуття, ст. 17)."""
+    """Повне видалення даних користувача (право на забуття, ст. 17).
+
+    Лишається ЛИШЕ HMAC-відбиток id у `trial:used` (якщо доступ уже видавався чи адмін
+    відмовив) — законний інтерес: щоб /zapomnij не відкривав новий trial. Ставимо ДО
+    видалення: якщо Redis недоступний — краще не видалити (повтор), ніж видалити без маркера."""
     async with session_factory()() as s:
+        u = await s.get(User, user_id)
+        if u is not None and access.had_access_decision(
+            u.access_status, u.access_until or "", u.decided_at or ""
+        ):
+            await access.mark_trial_used(user_id)  # trial, виданий ДО цього маркера (легасі)
         await _delete_pg(s, user_id)
         await s.commit()
     await _delete_redis(user_id)
@@ -154,6 +164,9 @@ async def purge_stale(today: date, denied_days: int = 30) -> int:
             )
         ).scalars().all()
         if ids:
+            # відмову адміна не «обнуляє» авто-чистка: відбиток лишається (див. delete_data)
+            for uid in ids:
+                await access.mark_trial_used(uid)
             await s.execute(delete(AssignmentDone).where(AssignmentDone.user_id.in_(ids)))
             await s.execute(delete(Session).where(Session.user_id.in_(ids)))
             await s.execute(delete(User).where(User.id.in_(ids)))

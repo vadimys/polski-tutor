@@ -124,11 +124,56 @@ async def _approved_welcome(message: Message, user_id: int) -> None:
         )
 
 
+async def _reply_by_status(message: Message, uid: int, inf: access.AccessInfo) -> bool:
+    """Відповідь за станом доступу (спільна для /start і відмови в trial). False — «new»:
+    вирішує викликач (реферал / розвилка ролі / «trial уже використано»)."""
+    today = clock.today_local()
+    if access.is_expired(inf, today) and inf.role == "teacher":
+        # викладачам доступ безкоштовний — НЕ показуємо учнівський paywall/churn-survey
+        await message.answer(
+            "👩‍🏫 <b>Термін твого викладацького доступу минув.</b>\n"
+            "Напиши адміну, щоб продовжити — доступ для викладачів безкоштовний.",
+            reply_markup=contact_admin_kb(),
+        )
+    elif access.is_expired(inf, today):
+        v = await experiments.expose("paywall_expiry", uid)  # A/B копії paywall
+        await message.answer(await _expired_paywall(uid, inf, v), reply_markup=churn_survey_kb())
+    elif inf.status == "approved":
+        await _approved_welcome(message, uid)
+    elif inf.status == "pending":
+        await message.answer(
+            "⏳ Твій запит на розгляді. Щойно адмін вирішить — сповіщу.",
+            reply_markup=contact_admin_kb(),
+        )
+    elif inf.status == "denied":
+        await message.answer(
+            "🚫 На жаль, доступ відхилено. Можеш написати адміну.",
+            reply_markup=contact_admin_kb(),
+        )
+    else:
+        return False
+    return True
+
+
+async def _refuse_trial(message: Message, uid: int) -> None:
+    """Trial НЕ видано (access.start_trial → None): стара кнопка, повтор, /zapomnij.
+    Показуємо те саме, що /start для цього стану; «new» тут = trial уже використано."""
+    if not await _reply_by_status(message, uid, await access.info(uid)):
+        await message.answer(
+            "🎁 Безкоштовний пробний період уже використано — він видається один раз.\n"
+            "Щоб продовжити підготовку до B1, оформи підписку 👇",
+            reply_markup=extend_request_kb(),
+        )
+
+
 async def _grant_referral(message: Message, uid: int, teacher_id: int, group_id: int, group_name: str) -> None:
     """Відкрити trial приведеному учню + сповістити викладача (з назвою групи, якщо є)."""
-    until = await access.grant_trial(
+    until = await access.start_trial(
         uid, message.from_user.username or "", teacher_id, settings.trial_days, group_id=group_id
     )
+    if until is None:  # trial уже був (напр. до /zapomnij) — викладача не сповіщаємо
+        await _refuse_trial(message, uid)
+        return
     await vocab.seed_if_empty(uid, clock.today_local())
     grp = f" (група «{html.escape(group_name)}»)" if group_name else ""
     await message.answer(
@@ -167,7 +212,10 @@ async def _try_referral(message: Message, uid: int, payload: str) -> bool:
 
 async def _grant_friend(message: Message, uid: int, referrer: int) -> None:
     """Друг за посиланням учня → trial + фіксація реферала (винагорода — на оплаті друга)."""
-    until = await access.grant_trial(uid, message.from_user.username or "", 0, settings.trial_days)
+    until = await access.start_trial(uid, message.from_user.username or "", 0, settings.trial_days)
+    if until is None:  # trial уже був → без нового доступу й без реферала (анти-накрутка)
+        await _refuse_trial(message, uid)
+        return
     await vocab.seed_if_empty(uid, clock.today_local())
     await referrals.record_invite(uid, referrer)
     await message.answer(
@@ -301,28 +349,8 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject)
         else:
             from app.handlers.admin import send_hub  # адмін → одразу панель керування
             await send_hub(message)
-    elif access.is_expired(inf, clock.today_local()) and inf.role == "teacher":
-        # викладачам доступ безкоштовний — НЕ показуємо учнівський paywall/churn-survey
-        await message.answer(
-            "👩‍🏫 <b>Термін твого викладацького доступу минув.</b>\n"
-            "Напиши адміну, щоб продовжити — доступ для викладачів безкоштовний.",
-            reply_markup=contact_admin_kb(),
-        )
-    elif access.is_expired(inf, clock.today_local()):
-        v = await experiments.expose("paywall_expiry", uid)  # A/B копії paywall
-        await message.answer(await _expired_paywall(uid, inf, v), reply_markup=churn_survey_kb())
-    elif inf.status == "approved":
-        await _approved_welcome(message, uid)
-    elif inf.status == "pending":
-        await message.answer(
-            "⏳ Твій запит на розгляді. Щойно адмін вирішить — сповіщу.",
-            reply_markup=contact_admin_kb(),
-        )
-    elif inf.status == "denied":
-        await message.answer(
-            "🚫 На жаль, доступ відхилено. Можеш написати адміну.",
-            reply_markup=contact_admin_kb(),
-        )
+    elif await _reply_by_status(message, uid, inf):
+        return  # expired / approved / pending / denied — trial тут НЕ видається
     elif await _try_referral(message, uid, (command.args or "").strip()):
         return  # новий учень за реферальним посиланням — доступ уже відкрито
     else:  # новий без реферала → розвилка ролі
@@ -481,18 +509,24 @@ async def cb_exam_wait(cb: CallbackQuery) -> None:
 
 @router.callback_query(F.data == "onb:send")
 async def cb_send(cb: CallbackQuery, state: FSMContext) -> None:
-    """Органічний учень → авто-trial БЕЗ черги (self-serve freemium). Адмін лише інформується."""
+    """Органічний учень → авто-trial БЕЗ черги (self-serve freemium). Адмін лише інформується.
+
+    Хендлер поза AccessMiddleware, а кнопка «🚀 Почати безкоштовно» живе в історії чату
+    (і з'являється знову через onb:restart) → trial лише через access.start_trial (РАЗ)."""
     data = await state.get_data()
     exam_date = data.get("exam_date", "")
     confirmed = bool(data.get("confirmed", False))
     uid = cb.from_user.id
     username = cb.from_user.username or ""
-    until = await access.grant_trial(
+    until = await access.start_trial(
         uid, username, 0, settings.organic_trial_days, exam_date, confirmed
     )
-    await vocab.seed_if_empty(uid, clock.today_local())
     await state.clear()
     await cb.answer()
+    if until is None:  # уже мав доступ / pending / denied / trial використано до /zapomnij
+        await _refuse_trial(cb.message, uid)
+        return
+    await vocab.seed_if_empty(uid, clock.today_local())
     await cb.message.answer(
         f"🚀 <b>Доступ відкрито — {settings.organic_trial_days} днів безкоштовно!</b>\n"
         f"⏱ Відлік почнеться з твоєї <b>першої вправи</b> — тож починай, коли буде зручно.\n"
