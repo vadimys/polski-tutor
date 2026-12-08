@@ -33,7 +33,10 @@ PRIVACY_NOTICE = (
     "контролер даних).\n\n"
     "<b>Твої права:</b>\n"
     "• /moidane — переглянути всі свої дані\n"
-    "• /zapomnij — видалити все безповоротно"
+    "• /zapomnij — видалити все безповоротно\n\n"
+    "<i>Якщо ти вже мав безкоштовний період, після видалення лишається лише псевдонімізований "
+    "відбиток ID (HMAC-хеш, без імені й прогресу), щоб він не видавався повторно — законний "
+    "інтерес: запобігання зловживанням; зберігається, доки працює бот.</i>"
 )
 
 
@@ -58,16 +61,24 @@ async def cmd_export(message: Message) -> None:
 @router.message(Command("zapomnij"))
 async def cmd_forget(message: Message) -> None:
     await message.answer(
-        "⚠️ Видалити <b>ВСІ</b> твої дані (прогрес, доступ, історія вправ)? Це незворотно.",
+        "⚠️ Видалити <b>ВСІ</b> твої дані (прогрес, доступ, історія вправ)? Це незворотно.\n"
+        "<i>Якщо ти вже мав безкоштовний період, повторно він не видасться: лишиться лише "
+        "псевдонімізований відбиток ID (деталі — /prywatnosc).</i>",
         reply_markup=_confirm_kb(),
     )
 
 
 @router.callback_query(F.data == "gdpr:del")
 async def cb_delete(cb: CallbackQuery) -> None:
-    await gdpr.delete_data(cb.from_user.id)
+    marker_kept = await gdpr.delete_data(cb.from_user.id)
     await cb.answer("Видалено")
-    await cb.message.answer("🗑 Усі твої дані видалено. Щоб почати знову — /start.")
+    if marker_kept:
+        await cb.message.answer(
+            "🗑 Твої дані видалено. Лишився тільки псевдонімізований відбиток ID — тому "
+            "безкоштовний період повторно не видається. Продовжити можна з підпискою — /subskrypcja."
+        )
+    else:
+        await cb.message.answer("🗑 Усі твої дані видалено. Щоб почати знову — /start.")
 
 
 @router.callback_query(F.data == "gdpr:cancel")

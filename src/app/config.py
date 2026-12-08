@@ -73,6 +73,10 @@ class Settings(BaseSettings):
     # Trial: учень за посиланням викладача — довший; органічний (сам знайшов) — коротший
     trial_days: int = 30
     organic_trial_days: int = 14
+    # Секрет HMAC-відбитка «trial уже використано» (Redis `trial:used`, без сирого id).
+    # Порожньо → BOT_TOKEN. Задай ОДИН раз і не змінюй: зміна секрету/ротація токена
+    # «забуває» всі маркери → колишні юзери знову зможуть отримати trial після /zapomnij.
+    trial_marker_secret: str = ""
 
     # Підписка через Telegram Stars (XTR). 300⭐ ≈ ~25 zł/міс — нижче ринку self-study
     # (Duolingo 63 zł, Babbel 59 zł, Busuu 39 zł); нижче середнього. Змінюється в .env.
