@@ -13,14 +13,14 @@ trial (14/30 дн) обирав найдальшу сесію й отримув�
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from app.db.base import session_factory
-from app.db.models import User
+from app.db.models import Payment, User
 from app.handlers import onboarding
 from app.services import access, billing, clock, exam_dates
 
@@ -32,16 +32,25 @@ FEB, JUN, OCT, DEC = "2027-02-13", "2027-06-26", "2027-10-16", "2027-12-04"
 SESSIONS_2027 = [FEB, JUN, OCT, DEC]
 
 
+def _freeze(monkeypatch, day: date) -> None:
+    """І today_local, і now_local (decided_at пишеться з now_local) — інакше легасі-форма
+    «until = decided_at + 6 міс» залежала б від реальної дати прогону."""
+    monkeypatch.setattr(clock, "today_local", lambda: day)
+    monkeypatch.setattr(clock, "now_local", lambda: datetime(day.year, day.month, day.day, 12, tzinfo=clock.tz()))
+
+
 @pytest.fixture(autouse=True)
 def _frozen(monkeypatch):
     """Заморозити «сьогодні» й додати сесії 2027 — сценарій, у якому дірка відкривається."""
-    monkeypatch.setattr(clock, "today_local", lambda: TODAY)
+    _freeze(monkeypatch, TODAY)
     monkeypatch.setattr(exam_dates, "OFFICIAL_SESSIONS", [*exam_dates.OFFICIAL_SESSIONS, *SESSIONS_2027])
 
 
-async def _row(uid: int, *, until: str, status: str = "approved", role: str = "student") -> None:
+async def _row(
+    uid: int, *, until: str, status: str = "approved", role: str = "student", decided_at: str = ""
+) -> None:
     async with session_factory()() as s:
-        s.add(User(id=uid, access_status=status, access_until=until, role=role))
+        s.add(User(id=uid, access_status=status, access_until=until, role=role, decided_at=decided_at))
         await s.commit()
 
 
@@ -132,8 +141,7 @@ async def test_admin_window_extends_only_once(db, fake_redis):
 
 async def test_expired_admin_window_not_extended(db, fake_redis, monkeypatch):
     await _admin_approved(-7204)
-    later = date.fromisoformat(ADMIN_SIX) + timedelta(days=1)  # вікно вже минуло
-    monkeypatch.setattr(clock, "today_local", lambda: later)
+    _freeze(monkeypatch, date.fromisoformat(ADMIN_SIX) + timedelta(days=1))  # вікно вже минуло
     assert await access.set_exam_date(-7204, DEC) == ""
     assert (await access.info(-7204)).until == ADMIN_SIX
 
@@ -158,6 +166,57 @@ async def test_admin_marker_expires_with_window(db, fake_redis):
     assert await r.get(access.admin_window_key(-7207)) == until
     ttl = await r.ttl(access.admin_window_key(-7207))
     assert 0 < ttl <= (access.SIX_MONTHS_DAYS + 2) * 86400
+
+
+async def test_deny_revokes_admin_window(db, fake_redis, monkeypatch):
+    """Адмін відмовив → навіть якщо доступ згодом «ожив» (напр. бонусні дні), права нема."""
+    await _admin_approved(-7208)
+    _freeze(monkeypatch, TODAY + timedelta(days=1))
+    await access.deny(-7208)
+    assert await fake_redis_get(access.admin_window_key(-7208)) is None
+    await access.extend_days(-7208, 30)  # реактивація: until лишається адмінським (max)
+    assert (await access.info(-7208)).until == ADMIN_SIX
+    assert await access.set_exam_date(-7208, DEC) == ""
+    assert (await access.info(-7208)).until == ADMIN_SIX
+
+
+# ─────────────────── легасі: admin-вікна, видані ДО маркерів (форма decided_at + 6 міс) ───────────────────
+LEGACY_DECIDED = date(2026, 9, 1)
+LEGACY_UNTIL = (LEGACY_DECIDED + timedelta(days=access.SIX_MONTHS_DAYS)).isoformat()  # 2027-03-02
+
+
+async def test_legacy_admin_window_extends_once(db, fake_redis):
+    await _row(-7601, until=LEGACY_UNTIL, decided_at="2026-09-01T10:15")
+    assert await fake_redis_get(access.admin_window_key(-7601)) is None  # маркера немає
+    assert await access.set_exam_date(-7601, JUN) == JUN
+    assert await access.set_exam_date(-7601, DEC) == ""  # другий раз — ні
+    assert (await access.info(-7601)).until == JUN
+
+
+async def test_legacy_shape_but_payer_not_extended(db, fake_redis):
+    """Оплати рухають until без зміни decided_at → платник міг би «влучити» в легасі-форму."""
+    await _row(-7602, until=LEGACY_UNTIL, decided_at="2026-09-01T10:15")
+    async with session_factory()() as s:
+        s.add(Payment(user_id=-7602, teacher_id=0, stars=300, days=30, charge_id="c-7602"))
+        await s.commit()
+    assert await access.set_exam_date(-7602, DEC) == ""
+    assert (await access.info(-7602)).until == LEGACY_UNTIL
+
+
+async def test_legacy_other_shapes_not_extended(db, fake_redis):
+    near = (LEGACY_DECIDED + timedelta(days=access.SIX_MONTHS_DAYS + 1)).isoformat()
+    await _row(-7603, until=near, decided_at="2026-09-01T10:15")  # не рівно +6 міс
+    await _row(-7604, until=LEGACY_UNTIL, decided_at="")  # рішення не зафіксоване
+    await _row(-7605, until=LEGACY_UNTIL, decided_at="сміття")
+    for uid in (-7603, -7604, -7605):
+        assert await access.set_exam_date(uid, DEC) == ""
+
+
+async def test_marker_mismatch_is_authoritative_over_legacy_shape(db, fake_redis):
+    """Є маркер, але він не збігається → права нема, навіть якщо until має «легасі-форму»."""
+    await _row(-7606, until=LEGACY_UNTIL, decided_at="2026-09-01T10:15")
+    await access._anchor_r().set(access.admin_window_key(-7606), "2027-01-01")
+    assert await access.set_exam_date(-7606, DEC) == ""
 
 
 # ─────────────────────────── Redis недоступний → fail-closed ───────────────────────────
@@ -235,8 +294,10 @@ async def test_handler_forged_callback_does_not_revive_expired(db, fake_redis):
     await _row(-7502, until=yesterday)
     cb = _cb(-7502, f"onb:exam:{DEC}")  # стара кнопка / підроблений callback
     await onboarding.cb_examdate(cb)
-    assert "Доступ" not in _sent(cb)
-    assert (await access.info(-7502)).until == yesterday
+    text = _sent(cb)
+    assert "Дату іспиту збережено" in text and "Доступ" not in text  # дата пройшла, доступ — ні
+    inf = await access.info(-7502)
+    assert (inf.exam_date, inf.until) == (DEC, yesterday)
     assert await access.is_allowed(-7502, admin_id=0) is False
 
 
@@ -245,8 +306,10 @@ async def test_handler_payer_after_failed_exam_not_extended(db, fake_redis):
     await onboarding.cb_exam_failed(_cb(-7503, "exam:res:failed"))
     cb = _cb(-7503, f"onb:exam:{DEC}")
     await onboarding.cb_examdate(cb)
-    assert "Доступ" not in _sent(cb)
-    assert (await access.info(-7503)).until == paid
+    text = _sent(cb)
+    assert "Дату іспиту збережено" in text and "Доступ" not in text
+    inf = await access.info(-7503)
+    assert (inf.exam_date, inf.exam_result, inf.until) == (DEC, "", paid)
 
 
 async def test_handler_admin_window_reports_extension(db, fake_redis):
