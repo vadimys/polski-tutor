@@ -15,6 +15,12 @@ from app.db.base import session_factory
 from app.db.models import Assignment, AssignmentDone, Group, Session, User
 from app.services import access
 
+# Що лишається навіть після /zapomnij (див. access.TRIAL_USED_KEY) — одне джерело тексту
+_MARKER_LINE = (
+    "• Псевдонімізований відбиток ID (HMAC): позначка «безкоштовний період уже використано» — "
+    "без імені й прогресу; законний інтерес — запобігання зловживанням"
+)
+
 
 async def export_data(user_id: int) -> str:
     """Читабельний дамп усіх даних користувача (право на доступ, ст. 15)."""
@@ -28,7 +34,10 @@ async def export_data(user_id: int) -> str:
                 .limit(50)
             )
         ).all()
+    marker = await access.trial_used(user_id)
     if u is None:
+        if marker:  # після /zapomnij лишається лише відбиток — чесно кажемо про нього (ст. 15)
+            return f"🗂 <b>Твої дані</b>\n{_MARKER_LINE}\n\nБільше жодних даних про тебе немає."
         return "У нас немає збережених даних про тебе."
 
     from app.services import vocab
@@ -44,6 +53,8 @@ async def export_data(user_id: int) -> str:
         f"• Слів у повтореннях (SRS): {words}",
         f"• Створено: {u.created_at}",
     ]
+    if marker:
+        lines.append(_MARKER_LINE)
     if rows:
         lines.append(f"\n<b>Останні вправи ({len(rows)}):</b>")
         lines += [f"• {m} — {sc}% ({ts})" for m, sc, ts in rows]
@@ -129,12 +140,13 @@ async def _delete_pg(s, user_id: int) -> None:
         await s.delete(u)  # payments підуть каскадом (FK ondelete=CASCADE)
 
 
-async def delete_data(user_id: int) -> None:
+async def delete_data(user_id: int) -> bool:
     """Повне видалення даних користувача (право на забуття, ст. 17).
 
     Лишається ЛИШЕ HMAC-відбиток id у `trial:used` (якщо доступ уже видавався чи адмін
     відмовив) — законний інтерес: щоб /zapomnij не відкривав новий trial. Ставимо ДО
-    видалення: якщо Redis недоступний — краще не видалити (повтор), ніж видалити без маркера."""
+    видалення: якщо Redis недоступний — краще не видалити (повтор), ніж видалити без маркера.
+    Повертає True, якщо відбиток лишився (для чесного тексту користувачу)."""
     async with session_factory()() as s:
         u = await s.get(User, user_id)
         if u is not None and access.had_access_decision(
@@ -144,6 +156,7 @@ async def delete_data(user_id: int) -> None:
         await _delete_pg(s, user_id)
         await s.commit()
     await _delete_redis(user_id)
+    return await access.trial_used(user_id)
 
 
 async def purge_stale(today: date, denied_days: int = 30) -> int:
@@ -151,22 +164,25 @@ async def purge_stale(today: date, denied_days: int = 30) -> int:
     старше denied_days. Повертає к-сть видалених. Викликається щодня зі scheduler.
 
     PG-видалення — ОДНИМ bulk-запитом (не N раундтрипів → не блокує цикл надовго),
-    Redis-прибирання — по кожному (denied-юзери майже не мають Redis-слідів)."""
+    Redis-прибирання — по кожному (denied-юзери майже не мають Redis-слідів).
+
+    Чиста відмова (доступу ніколи не було) після чистки «згасає», як і задумано. Хто ж
+    уже мав доступ (trial/оплату) і потім отримав відмову — лишає відбиток `trial:used`,
+    щоб чистка не стала шляхом до нового trial (ставимо ДО видалення)."""
     cutoff = (today - timedelta(days=denied_days)).isoformat()
     async with session_factory()() as s:
-        ids = (
+        rows = (
             await s.execute(
-                select(User.id).where(
+                select(User.id, User.access_until).where(
                     User.access_status == "denied",
                     User.decided_at != "",
                     User.decided_at < cutoff,
                 )
             )
-        ).scalars().all()
+        ).all()
+        ids = [uid for uid, _ in rows]
         if ids:
-            # відмову адміна не «обнуляє» авто-чистка: відбиток лишається (див. delete_data)
-            for uid in ids:
-                await access.mark_trial_used(uid)
+            await access.mark_trials_used([uid for uid, until in rows if until])
             await s.execute(delete(AssignmentDone).where(AssignmentDone.user_id.in_(ids)))
             await s.execute(delete(Session).where(Session.user_id.in_(ids)))
             await s.execute(delete(User).where(User.id.in_(ids)))

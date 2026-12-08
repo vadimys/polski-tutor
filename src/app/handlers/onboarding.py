@@ -157,11 +157,12 @@ async def _reply_by_status(message: Message, uid: int, inf: access.AccessInfo) -
 
 async def _refuse_trial(message: Message, uid: int) -> None:
     """Trial НЕ видано (access.start_trial → None): стара кнопка, повтор, /zapomnij.
-    Показуємо те саме, що /start для цього стану; «new» тут = trial уже використано."""
+    Показуємо те саме, що /start для цього стану; «new» тут = маркер `trial:used` (уже мав
+    trial чи відмову до /zapomnij) — формулювання нейтральне, бо «використано» не завжди так."""
     if not await _reply_by_status(message, uid, await access.info(uid)):
         await message.answer(
-            "🎁 Безкоштовний пробний період уже використано — він видається один раз.\n"
-            "Щоб продовжити підготовку до B1, оформи підписку 👇",
+            "🎁 Безкоштовний пробний період для цього акаунта недоступний — він видається "
+            "лише один раз.\nЩоб продовжити підготовку до B1, оформи підписку 👇",
             reply_markup=extend_request_kb(),
         )
 
@@ -368,6 +369,9 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject)
 async def cb_role_student(cb: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     await cb.answer()
+    if await access.trial_used(cb.from_user.id):  # не обіцяємо «14 днів безкоштовно», яких не буде
+        await _refuse_trial(cb.message, cb.from_user.id)
+        return
     await cb.message.answer(
         "🎓 Чудово! Спершу скажи, <b>коли твій іспит</b> (лише офіційні сесії Держкомісії) — "
         "щоб скласти план і надіслати запит на доступ:",

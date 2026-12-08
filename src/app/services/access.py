@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 from dataclasses import dataclass
 from datetime import date, timedelta
 
@@ -20,6 +21,8 @@ from app.config import settings
 from app.db.base import session_factory
 from app.db.models import User
 from app.services import clock
+
+logger = logging.getLogger(__name__)
 
 SIX_MONTHS_DAYS = 182
 
@@ -84,6 +87,12 @@ async def mark_trial_used(user_id: int) -> bool:
     """Позначити trial використаним (ідемпотентно). True — якщо позначено ВПЕРШЕ:
     SADD атомарний, тож це й claim проти подвійного тапу/гонки."""
     return bool(await _anchor_r().sadd(TRIAL_USED_KEY, trial_fingerprint(user_id)))
+
+
+async def mark_trials_used(user_ids: list[int]) -> None:
+    """Пакетно позначити (один SADD) — для фонової чистки (gdpr.purge_stale)."""
+    if user_ids:
+        await _anchor_r().sadd(TRIAL_USED_KEY, *(trial_fingerprint(u) for u in user_ids))
 
 
 def had_access_decision(status: str, until: str, decided_at: str) -> bool:
@@ -314,8 +323,12 @@ async def start_trial(
             user_id, username, referred_by, days, exam_date, confirmed, group_id
         )
     except BaseException:
-        # збій БД — не «спалюємо» trial: знімаємо маркер, щоб людина могла спробувати ще раз
-        await _anchor_r().srem(TRIAL_USED_KEY, trial_fingerprint(user_id))
+        # збій БД — не «спалюємо» trial: знімаємо маркер, щоб людина могла спробувати ще раз.
+        # Відкат best-effort: його власна помилка НЕ має підмінити первинну (її й піднімаємо)
+        try:
+            await _anchor_r().srem(TRIAL_USED_KEY, trial_fingerprint(user_id))
+        except Exception:
+            logger.exception("trial:used — не вдалось зняти маркер після збою grant_trial")
         raise
 
 
