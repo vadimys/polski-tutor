@@ -83,6 +83,7 @@ async def _delete_redis(user_id: int) -> None:
             f"verbs:wrong:rekcja:{user_id}",
             f"polski:mist:{user_id}",  # колода помилок — теж БЕЗ TTL, персональні дані (ст.17)
             f"trial:anchored:{user_id}",  # прапорець «trial-відлік прив'язано до 1-ї вправи»
+            f"access:admin_window:{user_id}",  # маркер admin-вікна (access.admin_window_key)
         )
         await r.srem("polski:users", user_id)
         await r.hdel("reset:reqs", uid)
